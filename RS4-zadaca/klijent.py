@@ -11,6 +11,7 @@ import asyncio
 import os
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import aiohttp
@@ -72,21 +73,44 @@ async def dohvati_kamere(session: aiohttp.ClientSession, token: str) -> list[dic
         return await odgovor.json()
 
 
+async def zahtjev_ocitanje(
+    session: aiohttp.ClientSession,
+    token: str,
+    kamera_id: str,
+    scenarij: str = "normalno",
+    pokusaj: int = 1,
+    timeout: float | None = None,
+) -> tuple[int, dict, str | None]:
+    """GET /kamere/{kamera_id}/ocitanje – vraća (status, JSON tijelo, Retry-After).
+
+    Ako je zadan timeout (u sekundama) i odgovor ne stigne na vrijeme,
+    podiže se TimeoutError.
+    """
+    parametri = {"interval": INTERVAL, "scenarij": scenarij, "pokusaj": pokusaj}
+    dodatno = {"timeout": aiohttp.ClientTimeout(total=timeout)} if timeout else {}
+    async with session.get(
+        f"{BASE_URL}/kamere/{kamera_id}/ocitanje",
+        params=parametri,
+        headers=auth_zaglavlje(token),
+        **dodatno,
+    ) as odgovor:
+        tijelo = await odgovor.json(content_type=None)
+        return odgovor.status, tijelo, odgovor.headers.get("Retry-After")
+
+
 async def dohvati_ocitanje(
     session: aiohttp.ClientSession,
     token: str,
     kamera_id: str,
     scenarij: str = "normalno",
     pokusaj: int = 1,
+    timeout: float | None = None,
 ) -> tuple[int, dict]:
-    """GET /kamere/{kamera_id}/ocitanje – vraća (HTTP status, JSON tijelo)."""
-    parametri = {"interval": INTERVAL, "scenarij": scenarij, "pokusaj": pokusaj}
-    async with session.get(
-        f"{BASE_URL}/kamere/{kamera_id}/ocitanje",
-        params=parametri,
-        headers=auth_zaglavlje(token),
-    ) as odgovor:
-        return odgovor.status, await odgovor.json()
+    """Kao zahtjev_ocitanje, ali vraća samo (HTTP status, JSON tijelo)."""
+    status, tijelo, _ = await zahtjev_ocitanje(
+        session, token, kamera_id, scenarij, pokusaj, timeout
+    )
+    return status, tijelo
 
 
 async def prijava_i_kamere(session: aiohttp.ClientSession) -> tuple[str, list[str]]:
@@ -176,10 +200,226 @@ async def zadatak1() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Zadatak 2 – Testiranje konkurentnosti (točke 1–3)
+# ---------------------------------------------------------------------------
+
+MAX_POKUSAJA = 3
+POCETNO_CEKANJE = 0.5  # s; prije 2. pokušaja 0,5 s, prije 3. 1 s, ...
+
+
+async def dohvati_s_retry(
+    session: aiohttp.ClientSession,
+    token: str,
+    kamera_id: str,
+    scenarij: str = "normalno",
+    timeout: float | None = None,
+    ispis: bool = True,
+    povijest: list | None = None,
+) -> tuple[int | None, dict]:
+    """Dohvat očitanja s ponovnim pokušajem.
+
+    - 503 ili istek vremena: eksponencijalni backoff (0,5 s, 1 s, ...)
+    - 429: čeka onoliko sekundi koliko kaže zaglavlje Retry-After
+    Zahtjev se ponavlja s povećanim parametrom pokusaj, najviše MAX_POKUSAJA puta.
+    Uspješan (ili drugi neponovljiv) odgovor vraća se odmah.
+    Ako je zadana lista povijest, u nju se dodaje status svakog pokušaja
+    (None za istek vremena).
+    """
+    def log(poruka: str) -> None:
+        if ispis:
+            print(f"  {kamera_id}: {poruka}")
+
+    istek = (None, {"detail": f"istek vremena, neuspjeh nakon {MAX_POKUSAJA} pokušaja"})
+    zadnji = istek
+    cekanje = 0.0
+    for pokusaj in range(1, MAX_POKUSAJA + 1):
+        if cekanje:
+            log(f"čekam {cekanje:.1f} s prije pokušaja {pokusaj}")
+            await asyncio.sleep(cekanje)
+
+        backoff = POCETNO_CEKANJE * 2 ** (pokusaj - 1)  # čekanje prije sljedećeg
+        pocetak = time.perf_counter()
+        try:
+            status, tijelo, retry_after = await zahtjev_ocitanje(
+                session, token, kamera_id, scenarij, pokusaj, timeout
+            )
+        except TimeoutError:
+            log(f"pokušaj {pokusaj} -> istek vremena ({time.perf_counter() - pocetak:.2f} s)")
+            if povijest is not None:
+                povijest.append(None)
+            zadnji, cekanje = istek, backoff
+            continue
+
+        log(f"pokušaj {pokusaj} -> {status} ({time.perf_counter() - pocetak:.2f} s)")
+        if povijest is not None:
+            povijest.append(status)
+
+        if status == 503:
+            zadnji, cekanje = (status, tijelo), backoff
+        elif status == 429:
+            zadnji, cekanje = (status, tijelo), float(retry_after or backoff)
+        else:
+            return status, tijelo
+
+    return zadnji
+
+
+def ispisi_rezultat(status: int | None, tijelo: dict) -> None:
+    if status == 200:
+        print(f"  => očitanje: {tijelo['kamera_id']} {tijelo['grad']} {tijelo['ulaz']}, "
+              f"vozila: {tijelo['broj_vozila']}")
+    else:
+        print(f"  => bez očitanja (status {status}): {tijelo.get('detail')}")
+
+
+async def zadatak2() -> None:
+    async with aiohttp.ClientSession() as session:
+        token, _ = await prijava_i_kamere(session)
+
+        print("\n2.1 Ručni test scenarija na PU-02")
+        for scenarij, pokusaj in [("normalno", 1), ("poteskoce", 1), ("poteskoce", 2)]:
+            status, tijelo = await dohvati_ocitanje(session, token, "PU-02", scenarij, pokusaj)
+            opis = tijelo.get("detail") if status != 200 else f"vozila: {tijelo['broj_vozila']}"
+            print(f"  scenarij={scenarij}, pokusaj={pokusaj} -> {status} ({opis})")
+
+        print("\n2.2 Retry: PU-02, scenarij=poteskoce")
+        ispisi_rezultat(*await dohvati_s_retry(session, token, "PU-02", "poteskoce"))
+
+        print("\n2.3 Backoff: RO-02, scenarij=poteskoce, timeout 1 s")
+        pocetak = time.perf_counter()
+        rezultat = await dohvati_s_retry(session, token, "RO-02", "poteskoce", timeout=1)
+        ispisi_rezultat(*rezultat)
+        print(f"  ukupno trajanje: {time.perf_counter() - pocetak:.2f} s")
+
+
+# ---------------------------------------------------------------------------
+# Zadatak 2 – točke 4 i 5: 160 konkurentnih zahtjeva
+# ---------------------------------------------------------------------------
+
+BROJ_ZAHTJEVA = 160
+
+
+def nova_sesija_160() -> aiohttp.ClientSession:
+    """Zajednička sesija u kojoj svih 160 zahtjeva može biti aktivno (bez semafora)."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=BROJ_ZAHTJEVA))
+
+
+def raspored_kamera(oznake: list[str]) -> list[str]:
+    """160 zahtjeva raspoređeno redom po svim kamerama (PU-01, PU-02, ..., PU-01, ...)."""
+    return [oznake[i % len(oznake)] for i in range(BROJ_ZAHTJEVA)]
+
+
+def ispisi_brojac(naslov: str, brojac: Counter) -> None:
+    print(naslov)
+    for vrijednost, broj in brojac.most_common():
+        print(f"    {vrijednost}: {broj}")
+
+
+async def zadatak2_4() -> None:
+    async with nova_sesija_160() as session:
+        token, oznake = await prijava_i_kamere(session)
+        zahtjevi = raspored_kamera(oznake)
+        print(f"\n2.4 Šaljem {len(zahtjevi)} konkurentnih zahtjeva (samo prvi pokušaji, "
+              f"scenarij=normalno)...")
+
+        pocetak = time.perf_counter()
+        rezultati = await asyncio.gather(
+            *(zahtjev_ocitanje(session, token, oznaka) for oznaka in zahtjevi),
+            return_exceptions=True,
+        )
+        trajanje = time.perf_counter() - pocetak
+
+    statusi, retry_after, poruke = Counter(), Counter(), Counter()
+    for rezultat in rezultati:
+        if isinstance(rezultat, BaseException):
+            statusi[type(rezultat).__name__] += 1
+            continue
+        status, tijelo, ra = rezultat
+        statusi[status] += 1
+        if status != 200:
+            retry_after[ra] += 1
+            poruke[tijelo.get("detail")] += 1
+
+    print(f"  trajanje: {trajanje:.2f} s")
+    ispisi_brojac("  statusi prvih pokušaja:", statusi)
+    if retry_after:
+        ispisi_brojac("  Retry-After (odbijeni zahtjevi):", retry_after)
+        ispisi_brojac("  poruke (detail) odbijenih zahtjeva:", poruke)
+    else:
+        print("  svi zahtjevi su uspjeli, nijedan nije odbijen")
+
+
+async def zadatak2_5() -> None:
+    async with nova_sesija_160() as session:
+        token, oznake = await prijava_i_kamere(session)
+        zahtjevi = raspored_kamera(oznake)
+        print(f"\n2.5 Šaljem {len(zahtjevi)} konkurentnih zahtjeva s retryjem "
+              f"(429 -> čekanje prema Retry-After)...")
+
+        povijesti = [[] for _ in zahtjevi]
+        pocetak = time.perf_counter()
+        rezultati = await asyncio.gather(*(
+            dohvati_s_retry(session, token, oznaka, ispis=False, povijest=povijest)
+            for oznaka, povijest in zip(zahtjevi, povijesti)
+        ))
+        trajanje = time.perf_counter() - pocetak
+
+    prvi = Counter(p[0] for p in povijesti if p)
+    konacni = Counter(status for status, _ in rezultati)
+    odbijeni = [i for i, p in enumerate(povijesti) if p and p[0] == 429]
+    naknadno_uspjeli = [i for i in odbijeni if rezultati[i][0] == 200]
+    pokusaji = Counter(len(p) for p in povijesti)
+
+    print(f"  trajanje: {trajanje:.2f} s")
+    ispisi_brojac("  statusi prvih pokušaja:", prvi)
+    ispisi_brojac("  konačni statusi:", konacni)
+    ispisi_brojac("  broj pokušaja po zahtjevu:", pokusaji)
+    print(f"  odbijeno u 1. pokušaju (429): {len(odbijeni)}, "
+          f"od toga naknadno uspjelo: {len(naknadno_uspjeli)}")
+
+
+# ---------------------------------------------------------------------------
+# Zadatak 3 – Istodobna očitanja različitih studenata
+# ---------------------------------------------------------------------------
+
+async def zadatak3() -> None:
+    """Jedan zahtjev za RO-02 (scenarij=poteskoce, timeout 5 s), bez retryja.
+
+    Pokreće se istodobno s kolegama; zahtjev traje ≈ 3 s pa se zahtjevi preklapaju.
+    """
+    async with aiohttp.ClientSession() as session:
+        email, lozinka = procitaj_podatke_za_prijavu()
+        token = await prijava(session, email, lozinka)  # prijava unaprijed, prije znaka
+
+        input("\nSpreman. Pritisnite Enter na zajednički znak za početak...")
+        print(f"Zahtjev poslan u {time.strftime('%H:%M:%S')}")
+        pocetak = time.perf_counter()
+        try:
+            status, tijelo, retry_after = await zahtjev_ocitanje(
+                session, token, "RO-02", "poteskoce", pokusaj=1, timeout=5
+            )
+        except TimeoutError:
+            print(f"Istek vremena nakon {time.perf_counter() - pocetak:.2f} s")
+            return
+
+    print(f"Status: {status} ({time.perf_counter() - pocetak:.2f} s)")
+    if status == 200:
+        print(f"Očitanje: {tijelo['kamera_id']} {tijelo['grad']} {tijelo['ulaz']}, "
+              f"vozila: {tijelo['broj_vozila']}")
+    else:
+        print(f"Retry-After: {retry_after}")
+        print(f"detail: {tijelo.get('detail')}")
+
+
+# ---------------------------------------------------------------------------
 
 ZADACI = {
     "zadatak0": zadatak0,
     "zadatak1": zadatak1,
+    "zadatak2": zadatak2,
+    "zadatak2_4": zadatak2_4,
+    "zadatak2_5": zadatak2_5,
+    "zadatak3": zadatak3,
 }
 
 
