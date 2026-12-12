@@ -233,7 +233,7 @@ za kameru `RO-02` sa `scenarij=poteskoce`, `pokusaj=1` i timeoutom od 5 s, bez
 ponovnog pokušaja. Ispisuje vrijeme slanja, HTTP status te, u slučaju odgovora `429`,
 zaglavlje `Retry-After` i polje `detail`.
 
-**Pokus je odrađen samostalno** jer nije bilo drugih sudionika.
+**Pokus je odrađen samostalno** jer nisam imao drugog sudionika.
 
 | Broj sudionika | HTTP status prvog pokušaja | Retry-After |
 |---|---|---|
