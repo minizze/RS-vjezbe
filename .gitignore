@@ -1,0 +1,9 @@
+# Python virtualno okruženje
+.venv/
+__pycache__/
+
+# Tajne (lozinka, token) - nikad na GitHub
+.env
+
+# macOS
+.DS_Store
