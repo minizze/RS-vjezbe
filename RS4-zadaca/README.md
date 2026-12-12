@@ -13,9 +13,17 @@ i mjeri kako broj istodobnih zahtjeva utječe na trajanje dohvata.
 python3 -m venv .venv
 .venv/bin/pip install aiohttp
 cp .env.example .env          # upisati RS_EMAIL i RS_LOZINKA
-.venv/bin/python klijent.py zadatak0
-.venv/bin/python klijent.py zadatak1
+.venv/bin/python klijent.py <zadatak>
 ```
+
+| Naredba | Što radi |
+|---|---|
+| `zadatak0` | health, prijava i popis kamera |
+| `zadatak1` | sekvencijalni i konkurentni dohvat (semafor 2 i 6) |
+| `zadatak2` | scenariji na PU-02, retry i backoff (točke 1–3) |
+| `zadatak2_4` | 160 konkurentnih zahtjeva, samo prvi pokušaji |
+| `zadatak2_5` | 160 konkurentnih zahtjeva s čekanjem prema `Retry-After` |
+| `zadatak3` | jedan zahtjev za RO-02 na zajednički znak |
 
 Lozinka se čita iz datoteke `.env`, koja nije dio repozitorija (`.gitignore`).
 JWT token se dobiva prijavom pri svakom pokretanju i nigdje se ne sprema.
@@ -212,4 +220,38 @@ nakon 30 s čekanja, pa je pokus trajao ≈ 31 s.
     1: 120
     2: 40
   odbijeno u 1. pokušaju (429): 40, od toga naknadno uspjelo: 40
+```
+
+## Zadatak 3 – Istodobna očitanja različitih studenata
+
+```bash
+.venv/bin/python klijent.py zadatak3
+```
+
+Klijent se prijavi unaprijed, a na zajednički znak (Enter) pošalje **jedan** zahtjev
+za kameru `RO-02` sa `scenarij=poteskoce`, `pokusaj=1` i timeoutom od 5 s, bez
+ponovnog pokušaja. Ispisuje vrijeme slanja, HTTP status te, u slučaju odgovora `429`,
+zaglavlje `Retry-After` i polje `detail`.
+
+**Pokus je odrađen samostalno** jer nije bilo drugih sudionika.
+
+| Broj sudionika | HTTP status prvog pokušaja | Retry-After |
+|---|---|---|
+| 1 | 200 (≈ 3,1 s) | – |
+
+S jednim sudionikom (jednim JWT tokenom) ograničenje broja istodobnih studenata nije
+moguće doseći: više zahtjeva s istim tokenom poslužitelj broji kao jednog studenta
+(to je ograničenje od 120 istodobnih očitanja iz točke 2.4). Zato odgovor `429` s
+porukom u polju `detail` nije dobiven.
+
+**PITANJE:** Koliko zahtjeva od različitih studenata poslužitelj može istovremeno
+obrađivati? — *nije utvrđeno (pokus s jednim sudionikom).*
+
+```
+POST /auth/login -> 200 (token vrijedi 3600 s)
+
+Spreman. Pritisnite Enter na zajednički znak za početak...
+Zahtjev poslan u 22:56:12
+Status: 200 (3.12 s)
+Očitanje: RO-02 Rovinj jug, vozila: 97
 ```
